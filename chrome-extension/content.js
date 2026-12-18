@@ -51,12 +51,15 @@
 
   // =========================================================================
   // 2. Persist & restore playback rate across videos and page reloads
-  //    WgVideoPlayer's inner MultiPlayer exposes `playbackRate(rate)` which
-  //    updates both Video.js <video> and the Vue "倍速" UI button/menu.
+  //    - Saves rate immediately when user clicks an item in the "倍速" menu
+  //    - Never lets browser/Video.js source-load resets to 1.0x overwrite saved rate
+  //    - Restores via defaultPlaybackRate + Video.js + MultiPlayer.playbackRate()
+  //      with a UI hover-menu fallback so both speed and "倍速" label stay in sync
   // =========================================================================
-  const restoredRateVideos = new WeakSet();
-  const cancelledRateRestoreVideos = new WeakSet();
-  const applyingRateUntil = new WeakMap();
+  const uiSyncedVideos = new WeakSet();
+  const popoverTriedVideos = new WeakSet();
+  const lastRateEnforceAt = new WeakMap();
+  let isProgrammaticMenuClick = false;
 
   function loadSavedPlaybackRate() {
     try {
@@ -83,10 +86,22 @@
     }
   }
 
+  function isPlayRateUiSynced(targetRate) {
+    const trigger = document.querySelector('.mvp-replay-player-all-controls [data-name="PLAY_RATE"]');
+    if (!trigger || !trigger.textContent) return false;
+    const text = trigger.textContent.trim();
+    if (Math.abs(targetRate - 1) < 0.01) {
+      return !/(\d+(?:\.\d+)?)x/i.test(text) || /(?:^|\D)1(?:\.0+)?x/i.test(text);
+    }
+    const match = text.match(/(\d+(?:\.\d+)?)x/i);
+    return !!(match && Math.abs(Number.parseFloat(match[1]) - targetRate) < 0.01);
+  }
+
   function findInnerPlayer(video) {
     if (!window.angular || typeof window.angular.element !== 'function') return null;
 
     const candidates = [
+      document.querySelector('.fullscreen-right-footer'),
       document.querySelector('#wg-video-player-online-video'),
       document.querySelector('[wg-video-player]'),
       video && video.closest ? video.closest('[wg-video-player]') : null,
@@ -108,13 +123,15 @@
         }
         for (let scope of scopes) {
           let depth = 0;
-          while (scope && depth < 8) {
-            const inner = scope.player && scope.player._innerPlayer;
-            if (
-              inner &&
-              typeof inner.playbackRate === 'function' &&
-              (!video || !inner.el || inner.el.contains(video))
-            ) {
+          while (scope && depth < 30) {
+            const p = scope.player;
+            const inner =
+              p && p._innerPlayer && typeof p._innerPlayer.playbackRate === 'function'
+                ? p._innerPlayer
+                : p && typeof p.playbackRate === 'function'
+                ? p
+                : null;
+            if (inner && (!video || !(inner.el instanceof Node) || inner.el.contains(video))) {
               return inner;
             }
             scope = scope.$parent;
@@ -122,23 +139,113 @@
           }
         }
       } catch (_) {
-        // Ignore scope access issues
+        // Ignore scope access errors
       }
     }
     return null;
   }
 
+  function applyRateToMediaElement(video, targetRate) {
+    if (!video) return;
+    try {
+      video.defaultPlaybackRate = targetRate;
+    } catch (_) {}
+
+    const vjsPlayer =
+      video.player ||
+      (video.closest && video.closest('.video-js') ? video.closest('.video-js').player : null);
+
+    if (vjsPlayer) {
+      try {
+        if (typeof vjsPlayer.defaultPlaybackRate === 'function') {
+          vjsPlayer.defaultPlaybackRate(targetRate);
+        }
+        if (typeof vjsPlayer.playbackRate === 'function') {
+          vjsPlayer.playbackRate(targetRate);
+        }
+      } catch (_) {}
+    }
+
+    if (Math.abs(video.playbackRate - targetRate) >= 0.01) {
+      video.playbackRate = targetRate;
+    }
+  }
+
+  function trySyncViaPlayRatePopover(video, targetRate) {
+    if (popoverTriedVideos.has(video) || isPlayRateUiSynced(targetRate)) return;
+    const triggerSpan = document.querySelector(
+      '.mvp-replay-player-all-controls [data-name="PLAY_RATE"] span'
+    );
+    if (!triggerSpan) return;
+
+    popoverTriedVideos.add(video);
+    triggerSpan.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true, cancelable: true }));
+    triggerSpan.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true }));
+
+    setTimeout(() => {
+      try {
+        const menus = document.querySelectorAll('.mvp-control-collapse-menu');
+        for (const menu of menus) {
+          for (const item of menu.children) {
+            const text = item.textContent ? item.textContent.trim() : '';
+            const match = text.match(/^(\d+(?:\.\d+)?)x$/i);
+            if (match && Math.abs(Number.parseFloat(match[1]) - targetRate) < 0.01) {
+              isProgrammaticMenuClick = true;
+              try {
+                item.click();
+              } finally {
+                isProgrammaticMenuClick = false;
+              }
+              uiSyncedVideos.add(video);
+              console.log(LOG_PREFIX, `Restored playback rate via UI menu: ${targetRate}x`);
+              break;
+            }
+          }
+        }
+      } finally {
+        triggerSpan.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true, cancelable: true }));
+        triggerSpan.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, cancelable: true }));
+      }
+    }, 220);
+  }
+
+  function enforceSavedRateNow(video) {
+    const targetRate = loadSavedPlaybackRate();
+    if (targetRate === null || Math.abs(targetRate - 1) < 0.001) return false;
+
+    applyRateToMediaElement(video, targetRate);
+
+    const innerPlayer = findInnerPlayer(video);
+    if (innerPlayer) {
+      try {
+        innerPlayer.playbackRate(targetRate);
+      } catch (err) {
+        console.warn(LOG_PREFIX, 'innerPlayer.playbackRate() failed:', err);
+      }
+    }
+
+    if (isPlayRateUiSynced(targetRate) && Math.abs(video.playbackRate - targetRate) < 0.01) {
+      if (!uiSyncedVideos.has(video)) {
+        uiSyncedVideos.add(video);
+        console.log(LOG_PREFIX, `Restored playback rate: ${targetRate}x`);
+      }
+      return true;
+    }
+    return false;
+  }
+
   function applySavedPlaybackRate(video) {
-    const initialSaved = loadSavedPlaybackRate();
-    if (initialSaved === null || Math.abs(initialSaved - 1) < 0.001) {
-      restoredRateVideos.add(video);
-      return;
+    if (
+      loadSavedPlaybackRate() === null &&
+      video.playbackRate &&
+      Math.abs(video.playbackRate - 1) >= 0.01
+    ) {
+      savePlaybackRate(video.playbackRate);
     }
 
     let attempts = 0;
-    const maxAttempts = 15; // Up to ~7.5s for async WgVideoPlayer playerReady
+    const maxAttempts = 20; // Up to ~10s for async WgVideoPlayer & Vue play-rate mount
     let retryTimer = null;
-    let syncedViaPlayer = false;
 
     function clearRetryTimer() {
       if (retryTimer !== null) {
@@ -149,85 +256,52 @@
 
     function applyOnce() {
       clearRetryTimer();
-      if (syncedViaPlayer || cancelledRateRestoreVideos.has(video) || !document.contains(video)) {
-        return;
-      }
+      if (!document.contains(video)) return;
 
       const targetRate = loadSavedPlaybackRate();
-      if (targetRate === null) {
-        restoredRateVideos.add(video);
+      if (targetRate === null || Math.abs(targetRate - 1) < 0.001) return;
+
+      if (enforceSavedRateNow(video)) {
         return;
-      }
-
-      const innerPlayer = findInnerPlayer(video);
-      applyingRateUntil.set(video, Date.now() + 300);
-
-      if (innerPlayer) {
-        try {
-          innerPlayer.playbackRate(targetRate);
-          syncedViaPlayer = true;
-          restoredRateVideos.add(video);
-          console.log(LOG_PREFIX, `Restored playback rate: ${targetRate}x`);
-          return;
-        } catch (err) {
-          console.warn(LOG_PREFIX, 'innerPlayer.playbackRate() failed, falling back:', err);
-        }
-      }
-
-      // Immediate fallback on <video> while waiting for WgVideoPlayer playerReady
-      if (Math.abs(video.playbackRate - targetRate) >= 0.01) {
-        video.playbackRate = targetRate;
       }
 
       attempts += 1;
+      if (attempts === 5 && !isPlayRateUiSynced(targetRate)) {
+        trySyncViaPlayRatePopover(video, targetRate);
+      }
+
       if (attempts < maxAttempts) {
         retryTimer = setTimeout(applyOnce, 500);
       } else {
-        restoredRateVideos.add(video);
-        console.log(LOG_PREFIX, `Restored playback rate on <video>: ${targetRate}x`);
+        console.log(LOG_PREFIX, `Applied playback rate directly on <video>: ${targetRate}x`);
       }
     }
 
-    if (video.readyState >= 1) {
+    if (loadSavedPlaybackRate() !== null && Math.abs(loadSavedPlaybackRate() - 1) >= 0.001) {
       applyOnce();
-    } else {
-      video.addEventListener('loadedmetadata', applyOnce, { once: true });
-      retryTimer = setTimeout(applyOnce, 500);
     }
 
-    // Guard once on first play in case player initialization finishes around play start
-    video.addEventListener(
-      'play',
-      () => {
-        if (cancelledRateRestoreVideos.has(video)) return;
+    // Re-enforce if browser/Video.js resets playbackRate on source load or play
+    for (const evt of ['loadedmetadata', 'canplay', 'play', 'playing']) {
+      video.addEventListener(evt, () => {
         const targetRate = loadSavedPlaybackRate();
-        if (targetRate === null) return;
-        if (!syncedViaPlayer || Math.abs(video.playbackRate - targetRate) >= 0.01) {
-          applyingRateUntil.set(video, Date.now() + 300);
-          const innerPlayer = findInnerPlayer(video);
-          if (innerPlayer) {
-            try {
-              innerPlayer.playbackRate(targetRate);
-              syncedViaPlayer = true;
-              restoredRateVideos.add(video);
-              return;
-            } catch (_) {
-              // Fall through to direct <video> fallback
-            }
-          }
-          video.playbackRate = targetRate;
+        if (targetRate === null || Math.abs(targetRate - 1) < 0.001) return;
+        if (Math.abs(video.playbackRate - targetRate) >= 0.01 || !uiSyncedVideos.has(video)) {
+          enforceSavedRateNow(video);
         }
-      },
-      { once: true }
-    );
+      });
+    }
   }
 
   // Capture clicks on WgVideoPlayer's "倍速" menu items so manual choices save immediately
   document.addEventListener(
     'click',
     (event) => {
-      const target = event.target;
+      if (isProgrammaticMenuClick) return;
+      const rawTarget = event.target;
+      const target = rawTarget instanceof Element ? rawTarget : rawTarget && rawTarget.parentElement;
       if (!target || typeof target.closest !== 'function') return;
+
       const menu = target.closest('.mvp-control-collapse-menu');
       if (!menu) return;
 
@@ -243,12 +317,15 @@
       const chosenRate = Number.parseFloat(match[1]);
       if (!Number.isFinite(chosenRate)) return;
 
+      savePlaybackRate(chosenRate);
+
       const currentVideo = document.querySelector('video');
       if (currentVideo) {
-        cancelledRateRestoreVideos.add(currentVideo);
-        restoredRateVideos.add(currentVideo);
+        try {
+          currentVideo.defaultPlaybackRate = chosenRate;
+        } catch (_) {}
+        uiSyncedVideos.add(currentVideo);
       }
-      savePlaybackRate(chosenRate);
     },
     true
   );
@@ -417,10 +494,28 @@
     video.addEventListener('ended', () => handleVideoEnded(video));
 
     video.addEventListener('ratechange', () => {
-      const guardUntil = applyingRateUntil.get(video) || 0;
-      if (Date.now() < guardUntil) return;
-      if (!restoredRateVideos.has(video)) return;
-      savePlaybackRate(video.playbackRate);
+      const currentRate = video.playbackRate;
+      const savedRate = loadSavedPlaybackRate();
+
+      // If browser/Video.js reset rate back to 1.0x while a non-1x rate is saved, restore it
+      if (
+        savedRate !== null &&
+        Math.abs(savedRate - 1) >= 0.001 &&
+        Math.abs(currentRate - 1) < 0.01
+      ) {
+        const now = Date.now();
+        const prev = lastRateEnforceAt.get(video) || 0;
+        if (now - prev >= 150) {
+          lastRateEnforceAt.set(video, now);
+          enforceSavedRateNow(video);
+        }
+        return;
+      }
+
+      // Save non-1x speed changes (explicit 1.0x selection is saved via menu click above)
+      if (Number.isFinite(currentRate) && Math.abs(currentRate - 1) >= 0.01) {
+        savePlaybackRate(currentRate);
+      }
     });
 
     applySavedPlaybackRate(video);
@@ -477,5 +572,5 @@
     document.addEventListener('DOMContentLoaded', startObserver, { once: true });
   }
 
-  console.log(LOG_PREFIX, 'Initialized (v1.1.0).');
+  console.log(LOG_PREFIX, 'Initialized (v1.2.0).');
 })();

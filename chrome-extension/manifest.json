@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "学在浙大视频防暂停 & 自动连播助手",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "防止学在浙大（courses.zju.edu.cn）视频切换窗口时自动暂停，播完自动切换下一个视频并记住上次选择的倍速。",
   "content_scripts": [
     {
